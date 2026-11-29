@@ -14,6 +14,9 @@ deleted when its problem is solved or its rule moves into a test, an ADR or `CLA
   "Sign in and allow"; only a real-browser test caught it (IM-004).
 - Two simultaneous sign-ins could delete each other's new key: keys younger than `KEY_GRACE_SECONDS` are never
   swept unless replaced (IM-010).
+- A container's PID 1 inherits every orphan, and Node never reaps them: a health check that Docker kills at its
+  timeout leaves its children as zombies. The image runs `tini` as PID 1 and its health check is one process
+  (IM-075).
 - A CI job failing with "error from registry: retry-after" hit a registry rate limit: re-run the failed jobs
   before changing anything.
 

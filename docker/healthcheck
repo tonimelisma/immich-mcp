@@ -1,0 +1,7 @@
+#!/bin/sh
+# The image's health check: one HTTP request to the server's fixed /healthz path, which it answers
+# whatever path PUBLIC_URL has, so nothing has to be computed here. `exec` replaces this shell with
+# wget, so the check is a single process: when Docker kills it at its timeout, no child is left
+# behind to be orphaned. wget gives up after 4 s, inside the 5 s timeout, and ignores any proxy
+# settings the container was given.
+exec wget -q -Y off -T 4 -O /dev/null "http://127.0.0.1:${PORT:-8080}/healthz"

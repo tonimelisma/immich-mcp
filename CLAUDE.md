@@ -88,7 +88,7 @@ npm test                          # unit tests
 npx vitest run --dir test -t 'name'   # one unit test
 docker compose -f e2e/docker-compose.yml up -d --wait && npm run test:e2e   # e2e against a throwaway Immich
 npm run format                    # prettier --write
-script/image-smoke <image> [version]  # an image's runtime contract (needs Docker)
+script/image-smoke <image> [version]  # an image's runtime contract: health check, reaping, clean stop (needs Docker)
 script/process-check              # requirements, Validates tags and doc links agree
 script/stage start | pre-merge <PR> | post-merge <PR>
 ```

@@ -45,7 +45,8 @@ export function createApp({ config, store, box, fetch: fetchImpl, log = console.
   const base = basePath(config);
   const oauth = oauthRoutes(config, store, box, { fetch: fetchImpl, log });
 
-  app.get(`${base}/healthz`, (_req, res) => {
+  // Also at the fixed root path, so the image's health check needs no PUBLIC_URL to find it.
+  app.get([...new Set([`${base}/healthz`, '/healthz'])], (_req, res) => {
     res.json({ ok: true, version: VERSION });
   });
   app.use(oauth.router);

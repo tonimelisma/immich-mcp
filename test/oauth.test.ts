@@ -8,7 +8,7 @@ import type { Server } from 'node:http';
 import { createServer } from 'node:net';
 import { loadConfig } from '../src/config.js';
 import { hashToken, SecretBox } from '../src/crypto.js';
-import { createApp } from '../src/server.js';
+import { createApp, VERSION } from '../src/server.js';
 import { Store } from '../src/store.js';
 
 const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
@@ -233,6 +233,23 @@ describe('discovery', () => {
     const post = await fetch(`${base}/.well-known/oauth-authorization-server/mcp`, { method: 'POST' });
     expect(post.status).toBe(405);
     expect(((await post.json()) as Json).error).toBe('method_not_allowed');
+  });
+});
+
+describe('health', () => {
+  // Validates: IM-073
+  it('answers /healthz on the MCP path and at the fixed root path the image health check uses', async () => {
+    for (const path of ['/mcp/healthz', '/healthz']) {
+      const res = await fetch(`${base}${path}`);
+      expect(res.status, path).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, version: VERSION });
+    }
+    await new Promise((r) => server.close(r));
+    store.close();
+    await start({ PUBLIC_URL: 'http://127.0.0.1:1/' });
+    const res = await fetch(`${base}/healthz`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, version: VERSION });
   });
 });
 
