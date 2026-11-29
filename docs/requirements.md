@@ -120,8 +120,11 @@ workflow). Image checks: `script/image-smoke`. Release checks: the verify step o
   `mcp-protocol-version`. [verified]
 - **IM-074** The MCP endpoint shall serve clients speaking protocol 2026-07-28, and 2025-era clients with
   plain JSON responses, both statelessly. [verified]
-- **IM-073** The image shall run as a non-root user, keep its data in `/data`, and answer `/healthz` on the MCP
-  path with its version. [verified]
+- **IM-073** The image shall run as a non-root user, keep its data in `/data`, answer `/healthz` on the MCP
+  path and at the root with its version, and report healthy through its own health check whether or not
+  `PUBLIC_URL` has a path. [verified]
+- **IM-075** The image shall reap every orphaned process inside its container, and when `docker stop` sends
+  SIGTERM, the server shall exit 0 within 5 s. [verified]
 
 ## Release
 

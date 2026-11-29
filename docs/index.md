@@ -11,4 +11,5 @@
     SDK
 - [Lessons](lessons.md): rules learned the hard way, and problems still open.
 - [README](../README.md): what it is for, how to run it, configuration and releases.
-- [CHANGELOG](../CHANGELOG.md): changes up to 0.1.7; later releases' notes are on the GitHub releases.
+- [CHANGELOG](../CHANGELOG.md): changes up to 0.1.7, and later fixes whose cause deployers should know; every
+  release's notes are on the GitHub releases.

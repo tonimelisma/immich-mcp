@@ -9,7 +9,8 @@ reverse proxy: the MCP paths go to it, everything else stays with Immich.
 - `src/index.ts` starts the process: loads the config, opens the store and the encryption key, serves.
 - `src/config.ts` reads the environment (`PUBLIC_URL`, `IMMICH_URL`, timeouts, allow-lists); it is the one owner
   of settings and their defaults.
-- `src/server.ts` builds the Express app: `/healthz` on the MCP path, the OAuth routes, and the MCP endpoint.
+- `src/server.ts` builds the Express app: `/healthz` (on the MCP path, and at the root for the image's health
+  check), the OAuth routes, and the MCP endpoint.
   Each request gets a fresh `McpServer` bound to the caller's grant, so nothing is shared between users or
   calls. A request carrying the 2026-07-28 per-request envelope goes to the v2 SDK's `createMcpHandler`, and
   any other request is a 2025-era one, answered as plain JSON by the stateless streamable HTTP transport
@@ -33,6 +34,9 @@ reverse proxy: the MCP paths go to it, everything else stays with Immich.
 - `src/store.ts` is the SQLite store (`DATA_DIR`); `src/crypto.ts` seals the Immich key (AES-256-GCM) and hashes
   tokens and PKCE verifiers.
 - `src/version.ts` reads the version from `package.json`, the one place it is written.
+- `Dockerfile` builds the image. `tini` is PID 1: it passes `docker stop`'s SIGTERM on to Node and reaps
+  orphans, which Node as PID 1 never does. The health check, `docker/healthcheck`, `exec`s a single `wget` of
+  the root `/healthz`, so it computes nothing and leaves no child behind when Docker kills it at its timeout.
 
 ## Data
 

@@ -27,7 +27,8 @@ const server = app.listen(config.port, config.host, () => {
   );
 });
 
-const shutdown = () => {
+const shutdown = (signal: NodeJS.Signals) => {
+  console.log(`${signal}: shutting down`);
   server.close(() => {
     store.close();
     process.exit(0);

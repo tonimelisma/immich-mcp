@@ -1,7 +1,19 @@
 # Changelog
 
 Releases after 0.1.7 are made from every CI-green merge to `main`; their notes are generated from the merged
-pull requests on the [GitHub releases](https://github.com/tonimelisma/immich-mcp/releases).
+pull requests on the [GitHub releases](https://github.com/tonimelisma/immich-mcp/releases). Fixes whose cause
+deployers should know are also described here.
+
+## 0.1.17 (2026-11-29)
+
+- The container no longer collects zombie processes. Node ran as PID 1, which inherits every orphaned process
+  in the container and must reap it, and Node never does. Each health check ran `sh`, `wget` and a whole
+  `node -e` (to compute the health path from `PUBLIC_URL`); when one ran past its 5 s timeout under load,
+  Docker killed the `sh`, its `wget` or `node` child was handed to PID 1, and stayed a `<defunct>` zombie once
+  it exited. The image now runs `tini` as PID 1, which reaps orphans and passes `docker stop`'s SIGTERM on to
+  Node, and the health check is a single `wget` of a fixed `/healthz` that the server now also answers at the
+  root, with no `node` or shell left running. No deployment change: same variables, port and `/data`, and no
+  `init: true` needed.
 
 ## 0.1.7 (2026-11-24)
 

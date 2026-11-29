@@ -138,8 +138,8 @@ Every change merged to `main` that passes CI is a release: a `vX.Y.Z` tag with a
 [GitHub release](https://github.com/tonimelisma/immich-mcp/releases) whose notes list the merged changes, and the
 image `ghcr.io/tonimelisma/immich-mcp` tagged `X.Y.Z`, `X.Y`, `latest` and `sha-<commit>`, built for amd64 and
 arm64 with an SBOM and build provenance. Pin `X.Y.Z` and upgrade when you choose, or follow the releases or the
-`latest` tag with whatever you use to update containers. Changes up to 0.1.7 are listed in
-[CHANGELOG.md](CHANGELOG.md). Releases are built only by `.github/workflows/release.yml` on `main`; no tag points
+`latest` tag with whatever you use to update containers. Changes up to 0.1.7, and later fixes whose cause
+deployers should know, are in [CHANGELOG.md](CHANGELOG.md). Releases are built only by `.github/workflows/release.yml` on `main`; no tag points
 at an image before it has passed its checks and carries a build-provenance attestation and a keyless cosign
 signature, either of which you can require before deploying:
 
@@ -151,7 +151,9 @@ cosign verify ghcr.io/tonimelisma/immich-mcp@<digest> \
   --certificate-identity https://github.com/tonimelisma/immich-mcp/.github/workflows/release.yml@refs/heads/main
 ```
 
-`/healthz` on the MCP path (for example `https://photos.example.com/mcp/healthz`) reports the running version.
+`/healthz` on the MCP path (for example `https://photos.example.com/mcp/healthz`) reports the running version; the
+server also answers `/healthz` at the root, which the image's built-in health check uses. The image runs `tini` as
+its init, so it needs no `init: true`.
 
 ## Development
 

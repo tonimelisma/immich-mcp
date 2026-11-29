@@ -3,17 +3,36 @@
 #   script/image-smoke <image> [<expected version>]
 # It starts the image with only the required settings (Immich need not be reachable), then
 # requires /healthz on the MCP path to answer with the version, the OAuth metadata to be served,
-# the process to run as the unprivileged `node` user, and the data to land in /data.
-# Validates: IM-073
+# the process to run as the unprivileged `node` user, the data to land in /data, the image's own
+# health check to pass with and without a path in PUBLIC_URL, orphaned processes to be reaped,
+# and `docker stop` to end the server cleanly well inside Docker's 10 s kill timeout.
+# Validates: IM-073, IM-075
 set -eu
 image=$1
 want=${2:-}
 name=immich-mcp-smoke-$$
-cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
+cleanup() { docker rm -f "$name" "$name-root" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-docker run -d --name "$name" -p 127.0.0.1::8080 \
-  -e PUBLIC_URL=http://127.0.0.1:8080/mcp -e IMMICH_URL=http://127.0.0.1:9 "$image" >/dev/null
+# run <container> <PUBLIC_URL>: the image as deployed, its own health check probed every second.
+run() {
+  docker run -d --name "$1" -p 127.0.0.1::8080 --health-interval 1s \
+    -e PUBLIC_URL="$2" -e IMMICH_URL=http://127.0.0.1:9 "$image" >/dev/null
+}
+# healthy <container>: waits until Docker reports the image's health check passing.
+healthy() {
+  for _ in $(seq 1 30); do
+    [ "$(docker inspect -f '{{.State.Health.Status}}' "$1")" = healthy ] && return 0
+    sleep 1
+  done
+  echo "image-smoke: the health check of $1 never passed"
+  docker inspect -f '{{json .State.Health}}' "$1"
+  docker logs "$1"
+  exit 1
+}
+
+run "$name" http://127.0.0.1:8080/mcp
+run "$name-root" http://127.0.0.1:8080
 port=$(docker port "$name" 8080/tcp | head -n1 | sed 's/.*://')
 base=http://127.0.0.1:$port
 
@@ -47,4 +66,31 @@ docker exec "$name" sh -c 'test -n "$(ls -A /data)"' || {
   echo "image-smoke: nothing was written to /data"
   exit 1
 }
+
+healthy "$name"
+healthy "$name-root"
+echo "health check: passes with PUBLIC_URL on /mcp and on /"
+
+# An orphan, as a health check killed at its timeout leaves one: the shell exits while its child
+# runs on, so the child is handed to PID 1, which must reap it when it exits.
+docker exec "$name" sh -c 'sleep 1 & exit 0'
+sleep 3
+zombies=$(docker exec "$name" ps -o stat,pid,ppid,comm | awk 'NR > 1 && $1 ~ /^Z/')
+if [ -n "$zombies" ]; then
+  echo "image-smoke: PID 1 left zombie processes behind:"
+  docker exec "$name" ps -o stat,pid,ppid,comm
+  exit 1
+fi
+echo "orphans: reaped"
+
+started=$(date +%s%3N)
+docker stop "$name" >/dev/null
+took=$(($(date +%s%3N) - started))
+code=$(docker inspect -f '{{.State.ExitCode}}' "$name")
+if [ "$took" -ge 5000 ] || [ "$code" != 0 ]; then
+  echo "image-smoke: docker stop took ${took} ms and the server exited with $code (want under 5000 ms and 0)"
+  docker logs "$name"
+  exit 1
+fi
+echo "docker stop: ${took} ms, exit code $code"
 echo "image-smoke: ok ($image, version $version, user $user)"
