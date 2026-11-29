@@ -376,6 +376,27 @@ describe('OAuth', () => {
     await until('one key', async () => ((await claudeKeys(memberToken)).length === 1 ? true : undefined), 20);
   });
 
+  // Validates: IM-012
+  it('logs out the Immich password session it signed in with and stores no password', async () => {
+    const sessionIds = async () =>
+      ((await api('/sessions', { token: memberToken })).data as Json[]).map((x) => x.id as string);
+    const before = new Set(await sessionIds());
+    await signIn(MEMBER);
+    // The server's own login made a session; once the sign-in finishes, none newer than `before`
+    // remains. (A session from an earlier test's sign-in may still be leaving; that is fine.)
+    await until(
+      'the sign-in session to be logged out',
+      async () => ((await sessionIds()).every((id) => before.has(id)) ? true : undefined),
+      20,
+    );
+    // ...and the password is in no row of any table.
+    const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Json[];
+    for (const { name } of tables) {
+      const rows = store.db.prepare(`SELECT * FROM "${name as string}"`).all();
+      expect(JSON.stringify(rows)).not.toContain(MEMBER.password);
+    }
+  });
+
   // Validates: IM-004
   it('signs in from a real browser, which enforces the page security policy', async () => {
     const browser = await chromium.launch(
@@ -480,6 +501,48 @@ describe('tools as a regular user', () => {
       arguments: { people: ['Nobody At All'] },
     });
     expect(unknown.isError).toBe(true);
+  });
+
+  // Validates: IM-052
+  it('search_photos filters by camera, place, type, favorite and rating', async () => {
+    const found = async (args: Json) =>
+      parsed<{ photos: Json[] }>(await call('search_photos', args)).photos.map((p) => p.id as string);
+    // beach.jpg is TestMake Model A, forest.jpg TestMake Model B; sign.jpg and night.jpg have no camera.
+    expect((await found({ camera_make: 'TestMake' })).sort()).toEqual([ids.beach, ids.forest].sort());
+    expect(await found({ camera_model: 'Model B' })).toEqual([ids.forest]);
+    expect(await found({ camera_make: 'TestMake', camera_model: 'Model A' })).toEqual([ids.beach]);
+
+    // beach.jpg and night.jpg carry the same GPS position, forest.jpg one on another continent.
+    const place = await until('reverse geocoding', async () => {
+      const exif = (await api(`/assets/${ids.beach}`, { token: memberToken })).data as Json;
+      const info = exif.exifInfo as Json | undefined;
+      return info?.city && info.country
+        ? { city: info.city as string, country: info.country as string }
+        : undefined;
+    });
+    for (const filter of [{ city: place.city }, { country: place.country }, place]) {
+      const hits = await found(filter);
+      expect(hits).toEqual(expect.arrayContaining([ids.beach, ids.night]));
+      expect(hits).not.toContain(ids.forest);
+    }
+
+    const all = Object.values(ids);
+    expect(await found({ type: 'photo' })).toEqual(expect.arrayContaining(all));
+    expect(await found({ type: 'video' })).toEqual([]);
+
+    const marked = await api('/assets', {
+      token: memberToken,
+      method: 'PUT',
+      body: { ids: [ids.night], isFavorite: true, rating: 2 },
+    });
+    expect(marked.status).toBe(204);
+    const favorites = await found({ favorite: true });
+    expect(favorites).toContain(ids.night);
+    expect(favorites).not.toContain(ids.beach);
+    const others = await found({ favorite: false });
+    expect(others).toContain(ids.beach);
+    expect(others).not.toContain(ids.night);
+    expect(await found({ rating: 2 })).toEqual([ids.night]);
   });
 
   // Validates: IM-034

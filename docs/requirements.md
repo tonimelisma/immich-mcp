@@ -35,8 +35,7 @@ workflow). Image checks: `script/image-smoke`. Release checks: the verify step o
 - **IM-011** When the same sign-in form is submitted again, during or after the first submit, the server shall
   join the first sign-in and redirect to the same code. [verified]
 - **IM-012** When the API key has been created, the server shall log out the Immich password session it
-  used, and shall never store the password.
-  unverified: the e2e suite does not inspect Immich's session list; checked by reading `src/immich.ts`.
+  used, and shall never store the password. [verified]
 
 ## Safety
 
@@ -53,8 +52,7 @@ workflow). Image checks: `script/image-smoke`. Release checks: the verify step o
 - **IM-030** When `search_photos` is called, the server shall filter by date range, people, album, tags, file
   name and description, order by newest or oldest, and fail on a person name it cannot resolve. [verified]
 - **IM-052** When `search_photos` gets camera, place, type, favorite or rating filters, the server shall pass
-  them to Immich's metadata search.
-  unverified: the e2e fixtures carry no camera data and the suite exercises only the filters in IM-030.
+  them to Immich's metadata search. [verified]
 - **IM-031** When `search_photos` gets a plain day for `taken_after` or `taken_before`, the server shall
   match the local day where the photo was taken, not the UTC day. [verified]
 - **IM-032** When `search_photos` gets a `query`, the server shall run Immich's smart (CLIP) search, so a
