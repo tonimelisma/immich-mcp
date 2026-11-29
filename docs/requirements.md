@@ -116,8 +116,10 @@ workflow). Image checks: `script/image-smoke`. Release checks: the verify step o
 - **IM-070** If Immich does not answer a tool call within `IMMICH_TIMEOUT` (default 45 s, under Claude's 60 s),
   then the call shall end with a clear error, and its Immich requests shall stop. [verified]
 - **IM-071** The server shall log one line per tool call with the user, duration and outcome. [verified]
-- **IM-072** If the MCP transport rejects a request, then the server shall log why, with its
+- **IM-072** If the MCP SDK rejects a request, then the server shall log why, with its
   `mcp-protocol-version`. [verified]
+- **IM-074** The MCP endpoint shall serve clients speaking protocol 2026-07-28, and 2025-era clients with
+  plain JSON responses, both statelessly. [verified]
 - **IM-073** The image shall run as a non-root user, keep its data in `/data`, and answer `/healthz` on the MCP
   path with its version. [verified]
 

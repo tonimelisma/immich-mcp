@@ -1,6 +1,6 @@
 import express, { type Express, type Request, type Response } from 'express';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createMcpHandler, isLegacyRequest, McpServer } from '@modelcontextprotocol/server';
+import { NodeStreamableHTTPServerTransport, toNodeHandler } from '@modelcontextprotocol/node';
 import { basePath, type Config } from './config.js';
 import type { SecretBox } from './crypto.js';
 import { apiKeyOpts } from './immich.js';
@@ -77,36 +77,55 @@ export function createApp({ config, store, box, fetch: fetchImpl, log = console.
         },
         log,
       };
-      // Stateless: a fresh server and transport per request, so nothing is shared between users or calls.
-      const server = buildMcpServer(ctx);
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-        enableJsonResponse: true,
-      });
-      // The transport answers malformed requests itself (400 with a JSON-RPC error); say why in the log.
-      transport.onerror = (error) => {
+      // Requests the SDK refuses (400 with a JSON-RPC error) are answered by it; say why in the log.
+      const onerror = (error: Error) => {
         const version = req.get('mcp-protocol-version');
         log(
           `MCP request from ${grant.email} rejected: ${error.message}` +
             (version ? ` (mcp-protocol-version: ${version})` : ''),
         );
       };
+      // Stateless: a fresh server (and handler or transport) per request, so nothing is shared between users
+      // or calls. A 2026-07-28 request carries its protocol revision in the body; a 2025-era one does not.
+      const probe = new Request(new URL(req.originalUrl, 'http://mcp.invalid'), {
+        method: 'POST',
+        headers: req.headers as Record<string, string>,
+      });
+      if (await isLegacyRequest(probe, req.body)) {
+        // 2025-era clients get plain JSON responses from the stateless streamable HTTP transport.
+        const server = buildMcpServer(ctx);
+        const transport = new NodeStreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableJsonResponse: true,
+        });
+        transport.onerror = onerror;
+        res.on('close', () => {
+          left.abort();
+          void transport.close();
+          void server.close();
+        });
+        try {
+          await server.connect(transport);
+          await transport.handleRequest(req, res, req.body);
+        } catch (error) {
+          log(`MCP request failed: ${error instanceof Error ? error.message : String(error)}`);
+          if (!res.headersSent) {
+            res
+              .status(500)
+              .json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
+          }
+        }
+        return;
+      }
+      // No tool sends notifications, so the default response mode answers with one JSON body.
+      const handler = createMcpHandler(() => buildMcpServer(ctx), { legacy: 'reject', onerror });
       res.on('close', () => {
         left.abort();
-        void transport.close();
-        void server.close();
+        void handler.close();
       });
-      try {
-        await server.connect(transport);
-        await transport.handleRequest(req, res, req.body);
-      } catch (error) {
-        log(`MCP request failed: ${error instanceof Error ? error.message : String(error)}`);
-        if (!res.headersSent) {
-          res
-            .status(500)
-            .json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
-        }
-      }
+      await toNodeHandler(handler, {
+        onerror: (error) => log(`MCP request failed: ${error.message}`),
+      })(req, res, req.body);
     },
   );
 

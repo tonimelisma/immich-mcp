@@ -1,6 +1,5 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { ZodRawShapeCompat, ShapeOutput } from '@modelcontextprotocol/sdk/server/zod-compat.js';
-import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
+import type { CallToolResult, McpServer, ToolAnnotations } from '@modelcontextprotocol/server';
+import { z } from 'zod';
 import { AssetTypeEnum, type AssetResponseDto, type PersonResponseDto } from '@immich/sdk';
 import { describeError, isRevoked, isTimeout, type RequestOpts } from '../immich.js';
 import type { Grant } from '../store.js';
@@ -65,14 +64,14 @@ function errorResult(ctx: ToolContext, error: unknown): CallToolResult {
  * Registers a tool whose handler gets its arguments typed from `inputSchema`. Input mistakes and Immich
  * errors become tool errors, a revoked key ends the sign-in, and every call is logged with its duration.
  */
-export function defineTool<Shape extends ZodRawShapeCompat>(
+export function defineTool<Shape extends z.ZodRawShape>(
   server: McpServer,
   ctx: ToolContext,
   name: string,
   config: { title: string; description: string; inputSchema: Shape; annotations: ToolAnnotations },
-  handler: (args: ShapeOutput<Shape>) => Promise<CallToolResult>,
+  handler: (args: z.infer<z.ZodObject<Shape>>) => Promise<CallToolResult>,
 ): void {
-  const run = async (args: ShapeOutput<Shape>): Promise<CallToolResult> => {
+  const run = async (args: z.infer<z.ZodObject<Shape>>): Promise<CallToolResult> => {
     const started = Date.now();
     let result: CallToolResult;
     try {
@@ -87,7 +86,7 @@ export function defineTool<Shape extends ZodRawShapeCompat>(
     return result;
   };
   // The SDK's callback type is conditional on the schema; `run` has exactly the shape it resolves to.
-  server.registerTool(name, config, run as never);
+  server.registerTool(name, { ...config, inputSchema: z.object(config.inputSchema) }, run as never);
 }
 
 /** Drops undefined, null, '' and empty arrays and objects, so results carry only what is known. */

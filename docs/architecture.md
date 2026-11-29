@@ -1,6 +1,6 @@
 # Architecture
 
-A single Node.js process (TypeScript, MCP SDK, `@immich/sdk`, Express, SQLite) that is both the OAuth
+A single Node.js process (TypeScript, the v2 MCP SDK, `@immich/sdk`, Express, SQLite) that is both the OAuth
 authorization server and the MCP resource server for one Immich instance. It shares Immich's domain behind a
 reverse proxy: the MCP paths go to it, everything else stays with Immich.
 
@@ -9,9 +9,12 @@ reverse proxy: the MCP paths go to it, everything else stays with Immich.
 - `src/index.ts` starts the process: loads the config, opens the store and the encryption key, serves.
 - `src/config.ts` reads the environment (`PUBLIC_URL`, `IMMICH_URL`, timeouts, allow-lists); it is the one owner
   of settings and their defaults.
-- `src/server.ts` builds the Express app: `/healthz` on the MCP path, the OAuth routes, and the MCP endpoint
-  (streamable HTTP, a fresh `McpServer` per request, bound to the caller's grant). It logs every request the
-  transport rejects with its `mcp-protocol-version`.
+- `src/server.ts` builds the Express app: `/healthz` on the MCP path, the OAuth routes, and the MCP endpoint.
+  Each request gets a fresh `McpServer` bound to the caller's grant, so nothing is shared between users or
+  calls. A request carrying the 2026-07-28 per-request envelope goes to the v2 SDK's `createMcpHandler`, and
+  any other request is a 2025-era one, answered as plain JSON by the stateless streamable HTTP transport
+  (`isLegacyRequest` decides). It logs every request the SDK rejects, with its `mcp-protocol-version`
+  ([ADR 0004](adr/0004-own-oauth-server-on-the-v2-mcp-sdk.md)).
 - `src/oauth/` is the authorization server, our own code with no MCP SDK types
   ([ADR 0004](adr/0004-own-oauth-server-on-the-v2-mcp-sdk.md)). `router.ts` serves the endpoints:
   discovery documents, `authorize`, `token`, dynamic client registration limited to the redirect URI

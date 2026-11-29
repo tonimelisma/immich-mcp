@@ -3,9 +3,7 @@
  * client would do it, then every tool through the MCP client. Run with `npm run test:e2e`.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { type CallToolResult, Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createHash, randomBytes } from 'node:crypto';
 import { chromium } from 'playwright';
 import { readFileSync } from 'node:fs';
@@ -257,8 +255,12 @@ async function signIn(user: { email: string; password: string }, clientId?: stri
   return { ...((await res.json()) as { access_token: string; refresh_token: string }), clientId: id };
 }
 
+/** Connects as Claude does: protocol 2026-07-28, with no fallback to the 2025 handshake. */
 async function connect(accessToken: string): Promise<Client> {
-  const client = new Client({ name: 'e2e', version: '1' });
+  const client = new Client(
+    { name: 'e2e', version: '1' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  );
   await client.connect(
     new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
       requestInit: { headers: { authorization: `Bearer ${accessToken}` } },

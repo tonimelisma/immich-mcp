@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createHash } from 'node:crypto';
 import { DEFAULT_REDIRECT_URIS, loadConfig, redirectUriAllowed } from '../src/config.js';
 import { hashToken, pkceMatches, SecretBox } from '../src/crypto.js';
@@ -340,7 +341,7 @@ describe('MCP endpoint', () => {
         },
         body: JSON.stringify(body),
       });
-    return { post, close: () => new Promise((r) => server.close(r)) };
+    return { post, url, access_token, close: () => new Promise((r) => server.close(r)) };
   };
 
   // Validates: IM-070, IM-071
@@ -374,8 +375,68 @@ describe('MCP endpoint', () => {
       );
       expect(res.status).toBe(400);
       expect(log.join('\n')).toMatch(
-        /Unsupported protocol version: 2099-01-01.*mcp-protocol-version: 2099-01-01/,
+        /^MCP request from a@example.com rejected: .*2099-01-01.*\(mcp-protocol-version: 2099-01-01\)$/m,
       );
+    } finally {
+      await close();
+    }
+  });
+
+  // Validates: IM-074
+  it('serves a 2026-07-28 client', async () => {
+    const log: string[] = [];
+    const { url, access_token, close } = await setup(log);
+    const versions: (string | null)[] = [];
+    // Pinned, so the client refuses to fall back to the 2025 handshake.
+    const client = new Client(
+      { name: 'unit', version: '1' },
+      { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+    );
+    try {
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(url), {
+          requestInit: { headers: { authorization: `Bearer ${access_token}` } },
+          fetch: (input, init) => {
+            versions.push(new Headers(init?.headers).get('mcp-protocol-version'));
+            return fetch(input, init);
+          },
+        }),
+      );
+      const names = (await client.listTools()).tools.map((t) => t.name);
+      expect(names).toContain('search_photos');
+      const result = await client.callTool({ name: 'list_tags', arguments: {} });
+      expect(result.isError).toBe(true);
+      expect(versions.length).toBeGreaterThan(0);
+      expect(versions.every((v) => v === '2026-07-28')).toBe(true);
+      expect(log.filter((l) => l.includes('rejected'))).toEqual([]);
+    } finally {
+      await client.close();
+      await close();
+    }
+  });
+
+  // Validates: IM-074
+  it('still serves 2025-era clients with plain JSON', async () => {
+    const log: string[] = [];
+    const { post, close } = await setup(log);
+    try {
+      const res = await post({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'old', version: '1' },
+        },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toMatch(/^application\/json/);
+      const body = (await res.json()) as {
+        result: { protocolVersion: string; serverInfo: { name: string } };
+      };
+      expect(body.result.protocolVersion).toBe('2025-11-25');
+      expect(body.result.serverInfo.name).toBe('immich-mcp');
     } finally {
       await close();
     }
