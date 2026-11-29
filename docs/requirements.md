@@ -2,7 +2,7 @@
 
 Current behavior only; future work lives in GitHub issues. Each requirement is one EARS sentence, then
 `[verified]` (a test or check carries `Validates: <ID>`) or `unverified:` with the reason. IDs are never
-reused. Unit tests: `test/unit.test.ts`. End-to-end tests against a throwaway Immich: `e2e/flow.test.ts`
+reused. Unit tests: `test/unit.test.ts`; the OAuth endpoints over HTTP: `test/oauth.test.ts`. End-to-end tests against a throwaway Immich: `e2e/flow.test.ts`
 (the "smart search and OCR" block runs only with `E2E_ML=1`, in the weekly "E2E with machine learning"
 workflow). Image checks: `script/image-smoke`. Release checks: the verify step of
 `.github/workflows/release.yml`.
@@ -36,6 +36,18 @@ workflow). Image checks: `script/image-smoke`. Release checks: the verify step o
   join the first sign-in and redirect to the same code. [verified]
 - **IM-012** When the API key has been created, the server shall log out the Immich password session it
   used, and shall never store the password. [verified]
+- **IM-013** When a token or revocation request comes from a client registered with a secret, the server
+  shall require that secret, in the body or by HTTP Basic, and refuse a missing or wrong one with
+  `invalid_client`. [verified]
+- **IM-014** When an authorization request names an unknown client or an unregistered redirect URI, the server
+  shall answer 400 itself. Any other invalid parameter shall be redirected back to the client with `error`,
+  `state` and `iss`. A registered loopback redirect URI shall match on any port. [verified]
+- **IM-015** The server shall refuse an access token, code or refresh token after its lifetime
+  (`ACCESS_TOKEN_TTL`, 60 s, `REFRESH_TOKEN_TTL`), and answer every MCP request without a valid bearer token
+  with 401 and a `resource_metadata` challenge. [verified]
+- **IM-016** The OAuth endpoints browsers call shall allow any origin (CORS), answer other HTTP methods with
+  405, and rate-limit each address: 100 authorization, 50 token and 50 revocation requests per 15 minutes,
+  and 20 registrations per hour. [verified]
 
 ## Safety
 

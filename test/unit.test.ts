@@ -10,6 +10,9 @@ import { Store } from '../src/store.js';
 import { compact, formatDuration, mapLimit, summarizeAsset, takenAt } from '../src/tools/context.js';
 import { dateRange } from '../src/tools/read.js';
 
+const VERIFIER = 'v'.repeat(50);
+const CHALLENGE = createHash('sha256').update(VERIFIER).digest('base64url');
+
 const config = loadConfig({ PUBLIC_URL: 'https://photos.example.com/mcp', IMMICH_URL: 'http://immich:2283' });
 
 describe('redirect URI allow-list', () => {
@@ -114,7 +117,7 @@ describe('token lifecycle', () => {
       id: 'p1',
       clientId: client.client_id,
       redirectUri: 'https://claude.ai/api/mcp/auth_callback',
-      codeChallenge: 'challenge',
+      codeChallenge: CHALLENGE,
       state: 'xyz',
       scopes: ['immich'],
       expiresAt: now + 600,
@@ -138,14 +141,16 @@ describe('token lifecycle', () => {
     expect(redirect.searchParams.get('state')).toBe('xyz');
     expect(redirect.searchParams.get('iss')).toBe(config.publicUrl.href);
     const code = redirect.searchParams.get('code') as string;
-    expect(await provider.challengeForAuthorizationCode(client, code)).toBe('challenge');
     const other = { ...client, client_id: 'someone-else' };
-    await expect(provider.exchangeAuthorizationCode(other, code)).rejects.toThrow();
-    const tokens = await provider.exchangeAuthorizationCode(client, code);
+    await expect(provider.exchangeAuthorizationCode(other, code, VERIFIER)).rejects.toThrow();
+    await expect(provider.exchangeAuthorizationCode(client, code, 'w'.repeat(50))).rejects.toThrow(
+      /code_verifier/,
+    );
+    const tokens = await provider.exchangeAuthorizationCode(client, code, VERIFIER);
     expect(tokens.access_token).toBeTruthy();
-    await expect(provider.exchangeAuthorizationCode(client, code)).rejects.toThrow();
+    await expect(provider.exchangeAuthorizationCode(client, code, VERIFIER)).rejects.toThrow();
     const info = await provider.verifyAccessToken(tokens.access_token);
-    expect(info.extra?.grantId).toBe('g1');
+    expect(info.grantId).toBe('g1');
     expect(() => provider.issueCode('g1', 'p1')).toThrow(/expired/);
   });
 
@@ -153,16 +158,14 @@ describe('token lifecycle', () => {
   it('rotates refresh tokens and ends the sign-in on late reuse', async () => {
     const { store, provider, client } = setup();
     const code = provider.issueCode('g1', 'p1').searchParams.get('code') as string;
-    const first = await provider.exchangeAuthorizationCode(client, code);
-    const second = await provider.exchangeRefreshToken(client, first.refresh_token as string);
+    const first = await provider.exchangeAuthorizationCode(client, code, VERIFIER);
+    const second = await provider.exchangeRefreshToken(client, first.refresh_token);
     // A retry within the grace window still works.
-    await provider.exchangeRefreshToken(client, first.refresh_token as string);
+    await provider.exchangeRefreshToken(client, first.refresh_token);
     store.db
       .prepare('UPDATE refresh_tokens SET used_at = used_at - ? WHERE token_hash = ?')
-      .run(REFRESH_REUSE_GRACE_SECONDS + 1, hashToken(first.refresh_token as string));
-    await expect(provider.exchangeRefreshToken(client, first.refresh_token as string)).rejects.toThrow(
-      /reuse/,
-    );
+      .run(REFRESH_REUSE_GRACE_SECONDS + 1, hashToken(first.refresh_token));
+    await expect(provider.exchangeRefreshToken(client, first.refresh_token)).rejects.toThrow(/reuse/);
     expect(store.getGrant('g1')).toBeUndefined();
     await expect(provider.verifyAccessToken(second.access_token)).rejects.toThrow();
   });
@@ -171,8 +174,8 @@ describe('token lifecycle', () => {
   it('revoking a refresh token ends the sign-in', async () => {
     const { store, provider, client } = setup();
     const code = provider.issueCode('g1', 'p1').searchParams.get('code') as string;
-    const tokens = await provider.exchangeAuthorizationCode(client, code);
-    await provider.revokeToken(client, { token: tokens.refresh_token as string });
+    const tokens = await provider.exchangeAuthorizationCode(client, code, VERIFIER);
+    await provider.revokeToken(client, tokens.refresh_token);
     expect(store.getGrant('g1')).toBeUndefined();
     await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow();
   });
@@ -181,7 +184,7 @@ describe('token lifecycle', () => {
   it('stores only token hashes', async () => {
     const { store, provider, client } = setup();
     const code = provider.issueCode('g1', 'p1').searchParams.get('code') as string;
-    const tokens = await provider.exchangeAuthorizationCode(client, code);
+    const tokens = await provider.exchangeAuthorizationCode(client, code, VERIFIER);
     const dump = JSON.stringify([
       store.db.prepare('SELECT * FROM access_tokens').all(),
       store.db.prepare('SELECT * FROM refresh_tokens').all(),
@@ -316,13 +319,13 @@ describe('MCP endpoint', () => {
       id: 'p1',
       clientId: client.client_id,
       redirectUri: 'https://claude.ai/api/mcp/auth_callback',
-      codeChallenge: 'c',
+      codeChallenge: CHALLENGE,
       state: 's',
       scopes: ['immich'],
       expiresAt: now + 600,
     });
     const code = provider.issueCode('g1', 'p1').searchParams.get('code') as string;
-    const { access_token } = await provider.exchangeAuthorizationCode(client, code);
+    const { access_token } = await provider.exchangeAuthorizationCode(client, code, VERIFIER);
     const server = app.listen(0, '127.0.0.1');
     await new Promise((r) => server.once('listening', r));
     const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;

@@ -67,7 +67,8 @@ Architecture: [docs/architecture.md](docs/architecture.md); users' guide: [READM
 - Tests are hermetic: temporary directories and fixtures, never the developer's real data, config
   or accounts.
 - Tools are task-shaped and registered through `defineTool()` in `src/tools/context.ts`; each fix or
-  feature comes with a unit test (`test/unit.test.ts`) or an e2e test (`e2e/flow.test.ts`), in the style of
+  feature comes with a unit test (`test/unit.test.ts`; OAuth endpoints over HTTP in `test/oauth.test.ts`) or an
+  e2e test (`e2e/flow.test.ts`), in the style of
   the existing code.
 - Live checks through an Immich connector backed by this server, when one is available, use only the
   read-only tools (`about_connection`, `list_*`, `search_*`, `view_photos`, `get_photo_details`,

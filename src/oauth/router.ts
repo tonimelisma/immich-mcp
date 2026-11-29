@@ -1,22 +1,30 @@
 import express, { type Request, type Response, type Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
-import { authorizationHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/authorize.js';
-import { metadataHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/metadata.js';
-import { clientRegistrationHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/register.js';
-import { revocationHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/revoke.js';
-import { tokenHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/token.js';
-import type {
-  OAuthClientInformationFull,
-  OAuthMetadata,
-  OAuthProtectedResourceMetadata,
-} from '@modelcontextprotocol/sdk/shared/auth.js';
+import * as z from 'zod';
 import { randomUUID } from 'node:crypto';
 import { basePath, type Config } from '../config.js';
 import { newToken, type SecretBox } from '../crypto.js';
 import { describeError, LoginFailed, signInAndCreateKey } from '../immich.js';
 import type { PendingAuthorization, Store } from '../store.js';
+import {
+  allowedMethods,
+  authenticateClient,
+  type ClientRequest,
+  cors,
+  invalidClient,
+  invalidRequest,
+  limit,
+  OAuthError,
+  sendError,
+} from './http.js';
 import { renderLoginPage, renderMessagePage, signInPageHeaders } from './login-page.js';
 import { ImmichOAuthProvider, SCOPE } from './provider.js';
+import {
+  type AuthorizationServerMetadata,
+  type ClientInformation,
+  ClientMetadataSchema,
+  type ProtectedResourceMetadata,
+} from './types.js';
 
 export interface OAuthRoutes {
   router: Router;
@@ -46,7 +54,7 @@ export function oauthRoutes(
   const provider = new ImmichOAuthProvider(store, config, loginPath);
 
   const issuer = config.publicUrl.href;
-  const metadata: OAuthMetadata = {
+  const metadata: AuthorizationServerMetadata = {
     issuer,
     authorization_endpoint: at('/oauth/authorize'),
     token_endpoint: at('/oauth/token'),
@@ -60,7 +68,7 @@ export function oauthRoutes(
     scopes_supported: [SCOPE],
     authorization_response_iss_parameter_supported: true,
   };
-  const resourceMetadata: OAuthProtectedResourceMetadata = {
+  const resourceMetadata: ProtectedResourceMetadata = {
     resource: config.publicUrl.href,
     authorization_servers: [issuer],
     scopes_supported: [SCOPE],
@@ -72,25 +80,200 @@ export function oauthRoutes(
     .href;
 
   const router = express.Router();
+  const metadataRoute = (document: object) =>
+    express.Router().use(cors(), allowedMethods(['GET', 'OPTIONS']), (_req: Request, res: Response) => {
+      res.status(200).json(document);
+    });
   for (const path of new Set([
     `/.well-known/oauth-authorization-server${base}`,
     `/.well-known/openid-configuration${base}`,
     `${base}/.well-known/oauth-authorization-server`,
     `${base}/.well-known/openid-configuration`,
   ])) {
-    router.use(path, metadataHandler(metadata));
+    router.use(path, metadataRoute(metadata));
   }
-  router.use(`/.well-known/oauth-protected-resource${base}`, metadataHandler(resourceMetadata));
+  router.use(`/.well-known/oauth-protected-resource${base}`, metadataRoute(resourceMetadata));
 
-  // The sign-in page's headers depend on the redirect URI, so ImmichOAuthProvider.authorize sets them.
-  router.use(`${base}/oauth/authorize`, authorizationHandler({ provider }));
-  router.use(`${base}/oauth/token`, tokenHandler({ provider }));
-  // Client secrets never expire: an expiring secret would silently end every sign-in after it.
+  router.use(
+    `${base}/oauth/authorize`,
+    allowedMethods(['GET', 'POST']),
+    express.urlencoded({ extended: false }),
+    limit(15, 100, 'authorization requests'),
+    (req: Request, res: Response) => authorize(req, res),
+  );
+  router.use(
+    `${base}/oauth/token`,
+    cors(),
+    allowedMethods(['POST']),
+    express.urlencoded({ extended: false }),
+    limit(15, 50, 'token requests'),
+    authenticateClient(store, log),
+    (req: ClientRequest, res: Response) => exchangeToken(req, res),
+  );
   router.use(
     `${base}/oauth/register`,
-    clientRegistrationHandler({ clientsStore: provider.clientsStore, clientSecretExpirySeconds: 0 }),
+    cors(),
+    allowedMethods(['POST']),
+    express.json(),
+    limit(60, 20, 'client registration requests'),
+    (req: Request, res: Response) => registerClient(req, res),
   );
-  router.use(`${base}/oauth/revoke`, revocationHandler({ provider }));
+  router.use(
+    `${base}/oauth/revoke`,
+    cors(),
+    allowedMethods(['POST']),
+    express.urlencoded({ extended: false }),
+    limit(15, 50, 'token revocation requests'),
+    authenticateClient(store, log),
+    (req: ClientRequest, res: Response) => revokeToken(req, res),
+  );
+
+  /** RFC 7591 dynamic registration, limited to the redirect URI allow-list. */
+  const registerClient = (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const parsed = ClientMetadataSchema.safeParse(req.body);
+      if (!parsed.success) throw new OAuthError('invalid_client_metadata', z.prettifyError(parsed.error));
+      res.status(201).json(provider.clientsStore.registerClient(parsed.data));
+    } catch (error) {
+      sendError(res, error, log);
+    }
+  };
+
+  const AuthorizationRequest = z.object({
+    response_type: z.literal('code'),
+    code_challenge: z.string(),
+    code_challenge_method: z.literal('S256'),
+    scope: z.string().optional(),
+    state: z.string().optional(),
+    resource: z.url().optional(),
+  });
+
+  /**
+   * RFC 6749 §4.1.1 with PKCE. Until the client and its redirect URI are established, errors are answered
+   * here (400); after that they go back to the client's redirect URI with `state` and `iss` (§4.1.2.1).
+   */
+  const authorize = (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const params = (req.method === 'POST' ? req.body : req.query) as Record<string, unknown>;
+    let client: ClientInformation;
+    let redirectUri: string;
+    try {
+      const clientId = typeof params.client_id === 'string' ? params.client_id : undefined;
+      if (!clientId) throw invalidRequest('client_id is required');
+      const found = store.getClient(clientId);
+      if (!found) throw invalidClient('Invalid client_id');
+      client = found;
+      const requested = typeof params.redirect_uri === 'string' ? params.redirect_uri : undefined;
+      if (requested !== undefined) {
+        if (!URL.canParse(requested)) throw invalidRequest('redirect_uri must be a valid URL');
+        if (!client.redirect_uris.some((registered) => redirectUriMatches(requested, registered))) {
+          throw invalidRequest('Unregistered redirect_uri');
+        }
+        redirectUri = requested;
+      } else if (client.redirect_uris.length === 1) {
+        redirectUri = client.redirect_uris[0] as string;
+      } else {
+        throw invalidRequest('redirect_uri must be specified when client has multiple registered URIs');
+      }
+    } catch (error) {
+      sendError(res, error, log);
+      return;
+    }
+    const state = typeof params.state === 'string' ? params.state : undefined;
+    try {
+      const parsed = AuthorizationRequest.safeParse(params);
+      if (!parsed.success) throw invalidRequest(z.prettifyError(parsed.error));
+      const { scope, code_challenge, resource } = parsed.data;
+      provider.authorize(
+        client,
+        {
+          redirectUri,
+          codeChallenge: code_challenge,
+          state,
+          scopes: scope === undefined ? [] : scope.split(' '),
+          resource: resource === undefined ? undefined : new URL(resource),
+        },
+        res,
+      );
+    } catch (error) {
+      const oauth =
+        error instanceof OAuthError ? error : new OAuthError('server_error', 'Internal Server Error', 500);
+      if (!(error instanceof OAuthError)) log(`authorize error: ${describeError(error)}`);
+      const target = new URL(redirectUri);
+      target.searchParams.set('error', oauth.code);
+      target.searchParams.set('error_description', oauth.message);
+      if (state !== undefined) target.searchParams.set('state', state);
+      target.searchParams.set('iss', issuer);
+      res.redirect(302, target.href);
+    }
+  };
+
+  const CodeGrant = z.object({
+    code: z.string(),
+    code_verifier: z.string(),
+    redirect_uri: z.string().optional(),
+    resource: z.url().optional(),
+  });
+  const RefreshGrant = z.object({
+    refresh_token: z.string(),
+    scope: z.string().optional(),
+    resource: z.url().optional(),
+  });
+
+  /** RFC 6749 §4.1.3 and §6: the authorization_code and refresh_token grants. */
+  const exchangeToken = async (req: ClientRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const client = req.client as ClientInformation;
+      const grantType = (req.body as Record<string, unknown> | undefined)?.grant_type;
+      if (typeof grantType !== 'string') throw invalidRequest('grant_type is required');
+      if (grantType === 'authorization_code') {
+        const parsed = CodeGrant.safeParse(req.body);
+        if (!parsed.success) throw invalidRequest(z.prettifyError(parsed.error));
+        const { code, code_verifier, redirect_uri, resource } = parsed.data;
+        res
+          .status(200)
+          .json(
+            await provider.exchangeAuthorizationCode(
+              client,
+              code,
+              code_verifier,
+              redirect_uri,
+              resource === undefined ? undefined : new URL(resource),
+            ),
+          );
+        return;
+      }
+      if (grantType === 'refresh_token') {
+        const parsed = RefreshGrant.safeParse(req.body);
+        if (!parsed.success) throw invalidRequest(z.prettifyError(parsed.error));
+        res.status(200).json(await provider.exchangeRefreshToken(client, parsed.data.refresh_token));
+        return;
+      }
+      throw new OAuthError(
+        'unsupported_grant_type',
+        'The grant type is not supported by this authorization server.',
+      );
+    } catch (error) {
+      sendError(res, error, log);
+    }
+  };
+
+  const RevocationRequest = z.object({ token: z.string(), token_type_hint: z.string().optional() });
+
+  /** RFC 7009 token revocation. */
+  const revokeToken = async (req: ClientRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const parsed = RevocationRequest.safeParse(req.body);
+      if (!parsed.success) throw invalidRequest(z.prettifyError(parsed.error));
+      await provider.revokeToken(req.client as ClientInformation, parsed.data.token);
+      res.status(200).json({});
+    } catch (error) {
+      sendError(res, error, log);
+    }
+  };
 
   /** Clients count as the same app when they register the same redirect URIs (claude.ai registers anew). */
   const sameApp = (a: string[], b: string[]) =>
@@ -104,7 +287,7 @@ export function oauthRoutes(
   const completeSignIn = async (
     requestId: string,
     pending: PendingAuthorization,
-    client: OAuthClientInformationFull,
+    client: ClientInformation,
     email: string,
     password: string,
     clientIp: string | undefined,
@@ -255,4 +438,29 @@ export function oauthRoutes(
   );
 
   return { router, provider, resourceMetadataUrl };
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * A requested redirect URI matches a registered one exactly, except that a loopback URI may use any port
+ * (RFC 8252 §7.3: native apps get an ephemeral port). Scheme, host, path and query must still match.
+ */
+export function redirectUriMatches(requested: string, registered: string): boolean {
+  if (requested === registered) return true;
+  let req: URL;
+  let reg: URL;
+  try {
+    req = new URL(requested);
+    reg = new URL(registered);
+  } catch {
+    return false;
+  }
+  if (!LOOPBACK_HOSTS.has(req.hostname) || !LOOPBACK_HOSTS.has(reg.hostname)) return false;
+  return (
+    req.protocol === reg.protocol &&
+    req.hostname === reg.hostname &&
+    req.pathname === reg.pathname &&
+    req.search === reg.search
+  );
 }

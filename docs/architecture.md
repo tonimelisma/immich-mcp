@@ -12,9 +12,14 @@ reverse proxy: the MCP paths go to it, everything else stays with Immich.
 - `src/server.ts` builds the Express app: `/healthz` on the MCP path, the OAuth routes, and the MCP endpoint
   (streamable HTTP, a fresh `McpServer` per request, bound to the caller's grant). It logs every request the
   transport rejects with its `mcp-protocol-version`.
-- `src/oauth/` is the authorization server: discovery documents, dynamic client registration limited to the
-  redirect URI allow-list, the sign-in page (`login-page.ts`, strict CSP), PKCE S256 codes, access tokens and
-  rotating refresh tokens (`provider.ts`). See [ADR 0001](adr/0001-sign-in-as-the-user-with-a-key-that-cannot-delete.md).
+- `src/oauth/` is the authorization server, our own code with no MCP SDK types
+  ([ADR 0004](adr/0004-own-oauth-server-on-the-v2-mcp-sdk.md)). `router.ts` serves the endpoints:
+  discovery documents, `authorize`, `token`, dynamic client registration limited to the redirect URI
+  allow-list, `revoke`, and the sign-in form. `http.ts` holds what they share: OAuth errors, CORS, 405,
+  rate limits and client authentication. `provider.ts` is the state machine: sign-in requests, PKCE S256
+  codes, access tokens and rotating refresh tokens. `bearer.ts` checks the MCP endpoint's bearer token.
+  `login-page.ts` is the sign-in page, under a strict CSP. See
+  [ADR 0001](adr/0001-sign-in-as-the-user-with-a-key-that-cannot-delete.md).
 - `src/immich.ts` talks to Immich: the password sign-in that creates the scoped API key and logs the password
   session out, the sweep of stale keys, timeouts and error classification. `USER_PERMISSIONS` and
   `ADMIN_PERMISSIONS` there are the only list of what a key may do.

@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
+import type { ClientInformation } from './oauth/types.js';
 
 export interface PendingAuthorization {
   id: string;
@@ -127,13 +127,13 @@ export class Store {
 
   // Clients
 
-  getClient(clientId: string): OAuthClientInformationFull | undefined {
+  getClient(clientId: string): ClientInformation | undefined {
     const row = this.db.prepare('SELECT info FROM clients WHERE client_id = ?').get(clientId) as
       Row | undefined;
-    return row ? (JSON.parse(str(row.info)) as OAuthClientInformationFull) : undefined;
+    return row ? (JSON.parse(str(row.info)) as ClientInformation) : undefined;
   }
 
-  saveClient(client: OAuthClientInformationFull, now: number): void {
+  saveClient(client: ClientInformation, now: number): void {
     this.db
       .prepare('INSERT INTO clients (client_id, info, created_at) VALUES (?, ?, ?)')
       .run(client.client_id, JSON.stringify(client), now);

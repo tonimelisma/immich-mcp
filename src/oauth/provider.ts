@@ -1,25 +1,17 @@
 import type { Response } from 'express';
-import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
-import {
-  InvalidClientMetadataError,
-  InvalidGrantError,
-  InvalidTokenError,
-} from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import type {
-  AuthorizationParams,
-  OAuthServerProvider,
-} from '@modelcontextprotocol/sdk/server/auth/provider.js';
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
-import type {
-  OAuthClientInformationFull,
-  OAuthTokenRevocationRequest,
-  OAuthTokens,
-} from '@modelcontextprotocol/sdk/shared/auth.js';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { redirectUriAllowed, type Config } from '../config.js';
-import { hashToken, newToken } from '../crypto.js';
+import { hashToken, newToken, pkceMatches } from '../crypto.js';
 import type { Grant, Store } from '../store.js';
+import { invalidGrant, OAuthError } from './http.js';
 import { renderLoginPage, signInPageHeaders } from './login-page.js';
+import type {
+  AccessTokenInfo,
+  AuthorizationParams,
+  ClientInformation,
+  ClientMetadata,
+  TokenResponse,
+} from './types.js';
 
 export const PENDING_TTL_SECONDS = 15 * 60;
 export const CODE_TTL_SECONDS = 60;
@@ -30,35 +22,47 @@ export const SCOPE = 'immich';
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
-export interface GrantAuthExtra extends Record<string, unknown> {
-  grantId: string;
-}
-
-class ClientsStore implements OAuthRegisteredClientsStore {
+class ClientsStore {
   constructor(
     private readonly store: Store,
     private readonly config: Config,
   ) {}
 
-  getClient(clientId: string) {
+  getClient(clientId: string): ClientInformation | undefined {
     return this.store.getClient(clientId);
   }
 
-  registerClient(client: Omit<OAuthClientInformationFull, 'client_id' | 'client_id_issued_at'>) {
-    const rejected = client.redirect_uris.filter(
+  /**
+   * Registers a client whose redirect URIs are all on the allow-list. A confidential client gets a secret
+   * that never expires: an expiring secret would silently end every sign-in after it.
+   */
+  registerClient(metadata: ClientMetadata): ClientInformation {
+    const rejected = metadata.redirect_uris.filter(
       (uri) => !redirectUriAllowed(uri, this.config.allowedRedirectUris),
     );
     if (rejected.length > 0) {
-      throw new InvalidClientMetadataError(`redirect_uri not allowed on this server: ${rejected.join(', ')}`);
+      throw new OAuthError(
+        'invalid_client_metadata',
+        `redirect_uri not allowed on this server: ${rejected.join(', ')}`,
+      );
     }
     const now = nowSeconds();
-    const full: OAuthClientInformationFull = { ...client, client_id: randomUUID(), client_id_issued_at: now };
-    this.store.saveClient(full, now);
-    return full;
+    const confidential = metadata.token_endpoint_auth_method !== 'none';
+    const client: ClientInformation = {
+      ...metadata,
+      client_id: randomUUID(),
+      client_id_issued_at: now,
+      ...(confidential
+        ? { client_secret: randomBytes(32).toString('hex'), client_secret_expires_at: 0 }
+        : {}),
+    };
+    this.store.saveClient(client, now);
+    return client;
   }
 }
 
-export class ImmichOAuthProvider implements OAuthServerProvider {
+/** The authorization server's state machine: sign-in requests, codes, tokens, revocation. */
+export class ImmichOAuthProvider {
   readonly clientsStore: ClientsStore;
 
   constructor(
@@ -70,11 +74,7 @@ export class ImmichOAuthProvider implements OAuthServerProvider {
   }
 
   /** Shows the Immich sign-in form; the login route finishes the flow. */
-  async authorize(
-    client: OAuthClientInformationFull,
-    params: AuthorizationParams,
-    res: Response,
-  ): Promise<void> {
+  authorize(client: ClientInformation, params: AuthorizationParams, res: Response): void {
     const id = newToken();
     this.store.savePending({
       id,
@@ -82,7 +82,7 @@ export class ImmichOAuthProvider implements OAuthServerProvider {
       redirectUri: params.redirectUri,
       codeChallenge: params.codeChallenge,
       state: params.state,
-      scopes: params.scopes?.length ? params.scopes : [SCOPE],
+      scopes: params.scopes.length ? params.scopes : [SCOPE],
       resource: params.resource?.href,
       expiresAt: nowSeconds() + PENDING_TTL_SECONDS,
     });
@@ -107,7 +107,7 @@ export class ImmichOAuthProvider implements OAuthServerProvider {
   /** Called by the login route once Immich accepted the password and the grant exists. */
   issueCode(grantId: string, pendingId: string): URL {
     const pending = this.store.getPending(pendingId, nowSeconds());
-    if (!pending) throw new InvalidGrantError('sign-in request expired');
+    if (!pending) throw invalidGrant('sign-in request expired');
     this.store.deletePending(pendingId);
     const code = newToken();
     this.store.saveCode(hashToken(code), {
@@ -125,56 +125,54 @@ export class ImmichOAuthProvider implements OAuthServerProvider {
     return target;
   }
 
-  async challengeForAuthorizationCode(client: OAuthClientInformationFull, authorizationCode: string) {
-    const code = this.store.getCode(hashToken(authorizationCode), nowSeconds());
-    if (!code || code.clientId !== client.client_id)
-      throw new InvalidGrantError('invalid authorization code');
-    return code.codeChallenge;
-  }
-
+  /**
+   * Exchanges a code for tokens: once, only for the client it was issued to, only with the PKCE verifier of
+   * its challenge, and only for the redirect URI and resource it was requested for.
+   */
   async exchangeAuthorizationCode(
-    client: OAuthClientInformationFull,
+    client: ClientInformation,
     authorizationCode: string,
-    _codeVerifier?: string,
+    codeVerifier: string,
     redirectUri?: string,
     resource?: URL,
-  ): Promise<OAuthTokens> {
-    // The SDK's token handler has already checked the PKCE verifier against challengeForAuthorizationCode.
+  ): Promise<TokenResponse> {
     const hash = hashToken(authorizationCode);
-    // Check the client before consuming, so another client presenting the code cannot burn it.
-    if (this.store.getCode(hash, nowSeconds())?.clientId !== client.client_id) {
-      throw new InvalidGrantError('invalid authorization code');
+    // Check the client and verifier before consuming, so a wrong presenter cannot burn the code.
+    const pending = this.store.getCode(hash, nowSeconds());
+    if (pending?.clientId !== client.client_id) throw invalidGrant('invalid authorization code');
+    if (!pkceMatches(codeVerifier, pending.codeChallenge)) {
+      throw invalidGrant('code_verifier does not match the challenge');
     }
     const code = this.store.takeCode(hash, nowSeconds());
-    if (!code) throw new InvalidGrantError('invalid authorization code');
+    if (!code) throw invalidGrant('invalid authorization code');
     if (redirectUri !== undefined && redirectUri !== code.redirectUri) {
-      throw new InvalidGrantError('redirect_uri does not match the authorization request');
+      throw invalidGrant('redirect_uri does not match the authorization request');
     }
     if (resource && code.resource && resource.href !== code.resource) {
-      throw new InvalidGrantError('resource does not match the authorization request');
+      throw invalidGrant('resource does not match the authorization request');
     }
     const grant = this.store.getGrant(code.grantId);
-    if (!grant) throw new InvalidGrantError('the sign-in was revoked');
+    if (!grant) throw invalidGrant('the sign-in was revoked');
     return this.issueTokens(grant);
   }
 
-  async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string): Promise<OAuthTokens> {
+  async exchangeRefreshToken(client: ClientInformation, refreshToken: string): Promise<TokenResponse> {
     const now = nowSeconds();
     const hash = hashToken(refreshToken);
     const token = this.store.getRefreshToken(hash, now);
-    if (!token) throw new InvalidGrantError('invalid refresh token');
+    if (!token) throw invalidGrant('invalid refresh token');
     const grant = this.store.getGrant(token.grantId);
-    if (!grant || grant.clientId !== client.client_id) throw new InvalidGrantError('invalid refresh token');
+    if (!grant || grant.clientId !== client.client_id) throw invalidGrant('invalid refresh token');
     if (token.usedAt !== undefined && now - token.usedAt > REFRESH_REUSE_GRACE_SECONDS) {
       // A rotated-out token came back: someone holds a copy. End the whole sign-in.
       this.store.deleteGrant(grant.id);
-      throw new InvalidGrantError('refresh token reuse detected; sign in again');
+      throw invalidGrant('refresh token reuse detected; sign in again');
     }
     this.store.markRefreshTokenUsed(hash, now);
     return this.issueTokens(grant);
   }
 
-  private issueTokens(grant: Grant): OAuthTokens {
+  private issueTokens(grant: Grant): TokenResponse {
     const now = nowSeconds();
     const accessToken = newToken();
     const refreshToken = newToken();
@@ -195,23 +193,17 @@ export class ImmichOAuthProvider implements OAuthServerProvider {
     };
   }
 
-  async verifyAccessToken(token: string): Promise<AuthInfo> {
+  /** The grant an unexpired access token belongs to; `invalid_token` (401) otherwise. */
+  async verifyAccessToken(token: string): Promise<AccessTokenInfo> {
     const access = this.store.getAccessToken(hashToken(token), nowSeconds());
     const grant = access && this.store.getGrant(access.grantId);
-    if (!access || !grant) throw new InvalidTokenError('invalid or expired access token');
-    const extra: GrantAuthExtra = { grantId: grant.id };
-    return {
-      token,
-      clientId: grant.clientId,
-      scopes: grant.scopes,
-      expiresAt: access.expiresAt,
-      resource: new URL(grant.resource ?? this.config.publicUrl.href),
-      extra,
-    };
+    if (!access || !grant) throw new OAuthError('invalid_token', 'invalid or expired access token', 401);
+    return { grantId: grant.id, clientId: grant.clientId, scopes: grant.scopes, expiresAt: access.expiresAt };
   }
 
-  async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
-    const hash = hashToken(request.token);
+  /** RFC 7009: a client revokes only its own tokens, and an unknown token is not an error. */
+  async revokeToken(client: ClientInformation, token: string): Promise<void> {
+    const hash = hashToken(token);
     const now = nowSeconds();
     const refresh = this.store.getRefreshToken(hash, now);
     if (refresh) {

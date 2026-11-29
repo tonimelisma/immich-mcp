@@ -1,12 +1,11 @@
 import express, { type Express, type Request, type Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { basePath, type Config } from './config.js';
 import type { SecretBox } from './crypto.js';
 import { apiKeyOpts } from './immich.js';
 import { oauthRoutes } from './oauth/router.js';
-import type { GrantAuthExtra } from './oauth/provider.js';
+import { type AuthenticatedRequest, requireBearer } from './oauth/bearer.js';
 import type { Grant, Store } from './store.js';
 import { registerAdminTools } from './tools/admin.js';
 import type { ToolContext } from './tools/context.js';
@@ -51,64 +50,65 @@ export function createApp({ config, store, box, fetch: fetchImpl, log = console.
   });
   app.use(oauth.router);
 
-  const auth = requireBearerAuth({
-    verifier: oauth.provider,
-    resourceMetadataUrl: oauth.resourceMetadataUrl,
-  });
+  const auth = requireBearer(oauth.provider, oauth.resourceMetadataUrl, log);
   const endpoint = base || '/';
 
-  app.post(endpoint, auth, express.json({ limit: '1mb' }), async (req: Request, res: Response) => {
-    const extra = req.auth?.extra as GrantAuthExtra | undefined;
-    const grant: Grant | undefined = extra && store.getGrant(extra.grantId);
-    if (!grant) {
-      res.status(401).json({ error: 'invalid_token' });
-      return;
-    }
-    // Each POST carries one call. Its Immich requests stop at the deadline, or as soon as the client hangs up.
-    const left = new AbortController();
-    const signal = AbortSignal.any([AbortSignal.timeout(config.immichTimeoutSeconds * 1000), left.signal]);
-    const ctx: ToolContext = {
-      grant,
-      opts: apiKeyOpts(config.immichUrl, box.open(grant.apiKeySealed), fetchImpl, signal),
-      immichPublicUrl: config.immichPublicUrl,
-      timeoutSeconds: config.immichTimeoutSeconds,
-      onRevoked: () => {
-        log(`Immich rejected the API key of ${grant.email}; ending that sign-in`);
-        store.deleteGrant(grant.id);
-      },
-      log,
-    };
-    // Stateless: a fresh server and transport per request, so nothing is shared between users or calls.
-    const server = buildMcpServer(ctx);
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined,
-      enableJsonResponse: true,
-    });
-    // The transport answers malformed requests itself (400 with a JSON-RPC error); say why in the log.
-    transport.onerror = (error) => {
-      const version = req.get('mcp-protocol-version');
-      log(
-        `MCP request from ${grant.email} rejected: ${error.message}` +
-          (version ? ` (mcp-protocol-version: ${version})` : ''),
-      );
-    };
-    res.on('close', () => {
-      left.abort();
-      void transport.close();
-      void server.close();
-    });
-    try {
-      await server.connect(transport);
-      await transport.handleRequest(req, res, req.body);
-    } catch (error) {
-      log(`MCP request failed: ${error instanceof Error ? error.message : String(error)}`);
-      if (!res.headersSent) {
-        res
-          .status(500)
-          .json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
+  app.post(
+    endpoint,
+    auth,
+    express.json({ limit: '1mb' }),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const grant: Grant | undefined = req.token && store.getGrant(req.token.grantId);
+      if (!grant) {
+        res.status(401).json({ error: 'invalid_token' });
+        return;
       }
-    }
-  });
+      // Each POST carries one call. Its Immich requests stop at the deadline, or as soon as the client hangs up.
+      const left = new AbortController();
+      const signal = AbortSignal.any([AbortSignal.timeout(config.immichTimeoutSeconds * 1000), left.signal]);
+      const ctx: ToolContext = {
+        grant,
+        opts: apiKeyOpts(config.immichUrl, box.open(grant.apiKeySealed), fetchImpl, signal),
+        immichPublicUrl: config.immichPublicUrl,
+        timeoutSeconds: config.immichTimeoutSeconds,
+        onRevoked: () => {
+          log(`Immich rejected the API key of ${grant.email}; ending that sign-in`);
+          store.deleteGrant(grant.id);
+        },
+        log,
+      };
+      // Stateless: a fresh server and transport per request, so nothing is shared between users or calls.
+      const server = buildMcpServer(ctx);
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      });
+      // The transport answers malformed requests itself (400 with a JSON-RPC error); say why in the log.
+      transport.onerror = (error) => {
+        const version = req.get('mcp-protocol-version');
+        log(
+          `MCP request from ${grant.email} rejected: ${error.message}` +
+            (version ? ` (mcp-protocol-version: ${version})` : ''),
+        );
+      };
+      res.on('close', () => {
+        left.abort();
+        void transport.close();
+        void server.close();
+      });
+      try {
+        await server.connect(transport);
+        await transport.handleRequest(req, res, req.body);
+      } catch (error) {
+        log(`MCP request failed: ${error instanceof Error ? error.message : String(error)}`);
+        if (!res.headersSent) {
+          res
+            .status(500)
+            .json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
+        }
+      }
+    },
+  );
 
   const methodNotAllowed = (_req: Request, res: Response) => {
     res
